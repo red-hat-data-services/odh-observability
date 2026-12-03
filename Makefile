@@ -42,16 +42,33 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 .PHONY: test
-test: manifests generate fmt vet ## Run tests with coverage (full pipeline).
-	go test $(shell go list ./... | grep -v /tests/e2e) -coverprofile cover.out
+# Keep live E2E packages excluded; explicitly include isolated AI Grid helper tests.
+# Resolve packages in recipes so discovery failures stop the target.
+test: manifests generate fmt vet logs-query-test ## Run tests with coverage (full pipeline).
+	packages="$$(go list ./... | grep -v /tests/e2e)"; \
+		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out
 
 .PHONY: unit-test
-unit-test: ## Run unit tests (no codegen prerequisites).
-	go test $(shell go list ./... | grep -v /tests/e2e)
+unit-test: logs-query-test ## Run unit tests (no codegen prerequisites).
+	packages="$$(go list ./... | grep -v /tests/e2e)"; \
+		go test $$packages ./tests/e2e/aigrid
 
 .PHONY: test-verbose
-test-verbose: ## Run unit tests with verbose output.
-	go test -v $(shell go list ./... | grep -v /tests/e2e)
+test-verbose: logs-query-test ## Run unit tests with verbose output.
+	packages="$$(go list ./... | grep -v /tests/e2e)"; \
+		go test -v $$packages ./tests/e2e/aigrid
+
+.PHONY: logs-query-test
+logs-query-test: ## Run the observability Python skill tests.
+	@python3 --version
+	@for test_dir in \
+		skills/observability-endpoint-discovery/tests \
+		skills/observability-metrics-query/tests \
+		skills/observability-traces-query/tests \
+		skills/observability-logs-query/tests; do \
+		echo "Running tests in $$test_dir"; \
+		python3 -m unittest discover -s "$$test_dir" -v || exit 1; \
+	done
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint against code.
@@ -68,6 +85,10 @@ e2e-test-monitoring: ## Run only the monitoring e2e suite against a cluster.
 .PHONY: e2e-test-coo-compatibility
 e2e-test-coo-compatibility: ## Run COO 1.5 / RHOAI 3.6 compatibility release-gate test (fixed CSV and Perses image contract).
 	go test ./tests/e2e/ -v -timeout 90m -count=1 $(E2E_TEST_FLAGS) -run '^TestCOOVersionCompatibility$$'
+
+.PHONY: e2e-test-ai-grid
+e2e-test-ai-grid: ## Run the opt-in AI Grid OATS suite against a prepared hub and two spokes.
+	go test ./tests/e2e/ -v -timeout 90m -count=1 $(E2E_TEST_FLAGS) -run '^TestAIGridObservability$$' -ai-grid-enabled=true
 
 .PHONY: e2e-test-olm-upgrade-survivability
 e2e-test-olm-upgrade-survivability: ## Run in-place COO/Tempo OLM upgrade survivability test (set E2E_TEST_* env vars; requires target channels).
