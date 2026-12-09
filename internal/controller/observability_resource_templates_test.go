@@ -115,6 +115,11 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
 			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
 			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
+			{record: "accelerator_memory_used_bytes_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_memory_used_bytes", 1)},
+			{record: "accelerator_temperature_celsius_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_temperature_celsius", 1)},
+			{record: "accelerator_power_usage_watts_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_power_usage_watts", 1)},
+			{record: "accelerator_gpu_ecc_sbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[5m])"},
+			{record: "accelerator_gpu_ecc_dbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m])"},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
@@ -203,20 +208,20 @@ func wantAttributionGroups() []attributionGroupSpec {
 			rules: []attributionRuleSpec{
 				{
 					record: "accelerator_gpu_hours_allocated",
-					expr: `max by (namespace, pod, modelName, UUID, gpu, Hostname, node) ` +
+					expr: `max by (namespace, pod, modelName, UUID, gpu, hostname, node) ` +
 						`((count_over_time(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0) ` +
 						`and (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}) ` +
-						`== on (UUID, gpu, Hostname, node) group_left ` +
-						`max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
+						`== on (UUID, gpu, hostname, node) group_left ` +
+						`max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
 					record: "accelerator_gpu_hours_utilized",
-					expr: `max by (namespace, pod, modelName, UUID, gpu, Hostname, node) ` +
+					expr: `max by (namespace, pod, modelName, UUID, gpu, hostname, node) ` +
 						`(avg_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) ` +
 						`and (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}) ` +
-						`== on (UUID, gpu, Hostname, node) group_left ` +
-						`max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
+						`== on (UUID, gpu, hostname, node) group_left ` +
+						`max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 			},
