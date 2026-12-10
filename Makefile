@@ -41,22 +41,30 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
+# Cluster-free DCGM fixture guards that share the e2e package: run them in CI
+# even though the live e2e suite itself needs an OpenShift cluster.
+E2E_DCGM_FIXTURE_GUARD := ^TestDCGM.*Exposition$$
+
 .PHONY: test
-# Keep live E2E packages excluded; explicitly include isolated AI Grid helper tests.
+# Keep live E2E packages excluded; explicitly include isolated AI Grid helper
+# tests and the cluster-free DCGM fixture guards that share their package.
 # Resolve packages in recipes so discovery failures stop the target.
 test: manifests generate fmt vet logs-query-test ## Run tests with coverage (full pipeline).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
-		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out
+		go test $$packages ./tests/e2e/aigrid -coverprofile cover.out; \
+		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: unit-test
 unit-test: logs-query-test ## Run unit tests (no codegen prerequisites).
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
-		go test $$packages ./tests/e2e/aigrid
+		go test $$packages ./tests/e2e/aigrid; \
+		go test ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: test-verbose
 test-verbose: logs-query-test ## Run unit tests with verbose output.
 	packages="$$(go list ./... | grep -v /tests/e2e)"; \
-		go test -v $$packages ./tests/e2e/aigrid
+		go test -v $$packages ./tests/e2e/aigrid; \
+		go test -v ./tests/e2e/ -run '$(E2E_DCGM_FIXTURE_GUARD)' -count=1
 
 .PHONY: logs-query-test
 logs-query-test: ## Run the observability Python skill tests.
@@ -201,6 +209,20 @@ test-alerts: validate-prometheus-rules $(PROMETHEUS_ALERT_RULES) ## Run Promethe
 	@echo "All Prometheus alert tests passed!"
 
 CLEANFILES += $(PROMETHEUS_ALERT_RULES)
+
+.PHONY: test-promtool
+test-promtool: ## Run rendered recording-rule promtool tests and fixture coverage checks.
+	@promtool="$${PROMTOOL:-promtool}"; \
+		command -v "$$promtool" >/dev/null || { \
+			echo "promtool is required for test-promtool; install Prometheus or set PROMTOOL"; \
+			exit 1; \
+		}; \
+		promtool_path="$$(command -v "$$promtool")"; \
+		if [[ "$$promtool_path" != /* ]]; then \
+			promtool_path="$$(cd "$$(dirname "$$promtool_path")" && pwd)/$$(basename "$$promtool_path")"; \
+		fi; \
+		PROMTOOL="$$promtool_path" go test ./internal/controller \
+			-run '^TestPromtool' -count=1
 
 ##@ Build
 

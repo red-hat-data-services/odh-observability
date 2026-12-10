@@ -20,7 +20,10 @@ flowchart TD
     B -- No --> E[Ensure finalizer]
     E --> F{ManagementState?}
     F -- Removed --> G[Delete all owned + set conditions False]
-    F -- Managed --> H[Check preconditions]
+    F -- Managed --> G2{Namespace matches
+    MONITORING_NAMESPACE?}
+    G2 -- No --> G3[Set MonitoringNamespaceMismatch + stop]
+    G2 -- Yes --> H[Check preconditions]
     H --> I{Prerequisite
     operators present?}
     I -- No --> J[Mark MonitoringDependenciesReady=False + aggregate Ready]
@@ -51,6 +54,8 @@ Before any feature deployment, the reconciler verifies prerequisite operators th
 
 If any required operator is missing, `MonitoringDependenciesReady` is set to False with the missing operator names and OperatorHub installation guidance. Reconciliation then stops without error (no retry -- the CRD watch will trigger re-reconciliation when operators are installed). The legacy `MonitoringAvailable` condition is updated in parallel for compatibility.
 
+A namespace gate runs before the dependency check. When `MONITORING_NAMESPACE` is set on the operator Deployment and differs from the effective `Monitoring.spec.namespace`, reconciliation sets `MonitoringNamespaceMismatch` on `Ready`, `ProvisioningSucceeded`, `MonitoringAvailable`, and `Korrel8rAvailable` and returns without deploying operands. The check exists because the informer caches and RBAC are scoped from the env var at deploy time, so the CR field can only agree with it or be refused; see [Standalone and split-namespace installs](../README.md#standalone-and-split-namespace-installs).
+
 The metrics TargetAllocator selects labeled ServiceMonitors and PodMonitors cluster-wide because KServe creates its scheduler monitors and per-workload TLS monitors in inference workload namespaces. The collector ServiceAccount has no Secret permissions. A separate TargetAllocator ServiceAccount receives the OpenTelemetry Operator discovery permissions through a dedicated ClusterRole plus namespace-scoped Roles for the current namespace set; an upgrade-safe legacy binding is retained because ClusterRoleBinding role references are immutable. It is configured with the same `secretNamespaces` allowlist, and namespace events trigger reconciliation so new namespaces receive the binding. `denyFSAccessThroughSMs` prevents selected monitors from making the collector expose file-backed credentials.
 
 Workload metrics are collected through eligible ServiceMonitor and PodMonitor resources. A pod label alone does not create a scrape target; workloads must expose a monitor that specifies the metrics endpoint, port, and any required authentication or TLS settings. Namespaces opt into monitor selection with `monitoring.opendatahub.io/scrape=true`, and the admission webhook adds the matching label to monitors created there.
@@ -58,6 +63,12 @@ Workload metrics are collected through eligible ServiceMonitor and PodMonitor re
 The TargetAllocator uses mTLS by default, with cert-manager provisioning its CA, serving, and client certificates. The collector is configured only with the HTTPS TargetAllocator endpoint. The upstream TargetAllocator may also expose its non-mTLS discovery port, but `allowInsecureAuthSecrets` remains disabled so authenticated ServiceMonitor credentials cannot be returned over plaintext HTTP.
 
 ### DCGM exporter scraping and trusted attribution
+
+The complete shipped metric and prerequisite catalog is in
+[ACCELERATOR_METRICS.md](ACCELERATOR_METRICS.md). In particular, RHOAI does
+not create a DCGM ServiceMonitor or PodMonitor; the monitor example below is
+an administrator-owned alternative used only when the built-in scrape is
+disabled.
 
 The built-in DCGM scrape uses unauthenticated HTTP on port 9400 by default. For a direct HTTPS exporter on that port, an administrator can configure certificate-verified HTTPS on the built-in path. Create a Secret in the monitoring namespace containing the exporter's PEM CA as `ca.crt`, then set the following on the standalone `Monitoring` resource:
 
@@ -71,7 +82,7 @@ spec:
 
 The configured name must match the exporter certificate; the collector verifies the CA and hostname and does not follow redirects. Keep the built-in scrape enabled. The option does not configure client certificates or bearer tokens. When a parent operator owns the `Monitoring` resource, its API and reconciliation must also support forwarding this field; otherwise it cannot be reliably configured through that parent.
 
-Alternatively, disable the built-in job and select a ServiceMonitor or PodMonitor, including when exporter authentication is required. Monitor-based scrapes are not trusted for model attribution. Ensure the monitor's namespace is opted in with `monitoring.opendatahub.io/scrape=true`, label the monitor `monitoring.opendatahub.io/scrape: "true"`, and reference a CA Secret rather than a file path; the TargetAllocator has permission to read selected monitor Secrets in allowed namespaces, while `denyFSAccessThroughSMs` blocks file-backed credentials.
+Alternatively, disable the built-in job and select a ServiceMonitor or PodMonitor, including when exporter authentication is required. Monitor-based scrapes are not trusted DCGM inputs. The shared exporter scrape reserves `DCGM_FI_*` names for the isolated built-in receiver; custom monitors must rename those fields to a nonreserved prefix if they need to retain raw measurements. Such renamed measurements do not feed the accelerator recording rules. Ensure the monitor's namespace is opted in with `monitoring.opendatahub.io/scrape=true`, label the monitor `monitoring.opendatahub.io/scrape: "true"`, and reference a CA Secret rather than a file path; the TargetAllocator has permission to read selected monitor Secrets in allowed namespaces, while `denyFSAccessThroughSMs` blocks file-backed credentials.
 
 TargetAllocator Prometheus CR discovery supports the `monitoring.coreos.com/v1` API group. The webhook also labels `monitoring.rhobs/v1` monitors, but those are not discovered by TargetAllocator.
 
@@ -113,16 +124,27 @@ spec:
         - targetLabel: job
           replacement: rhoai-accelerator-metrics
       metricRelabelings:
+        - sourceLabels: [Hostname]
+          regex: '(.+)'
+          targetLabel: hostname
+          action: replace
+        - action: labeldrop
+          regex: '^Hostname$'
         - sourceLabels: [__name__]
-          regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS)'
+          regex: 'DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS'
           action: keep
+        # Preserve custom-monitor measurements outside the reserved DCGM names.
+        - sourceLabels: [__name__]
+          regex: '(DCGM_FI_.*)'
+          targetLabel: __name__
+          replacement: 'external_$1'
 ```
 
-Set `spec.metrics.builtinDCGMScrapeEnabled: false` on a standalone `Monitoring` resource, or `spec.monitoring.metrics.builtinDCGMScrapeEnabled: false` on `DSCInitialization`, when this monitor scrapes the same DCGM targets. Omit the field (or set it to `true`) to retain built-in scraping. The namespace relabel supports namespace-proxy queries. The monitor keeps the `rhoai-accelerator-metrics` job identity, node/component labels, and DCGM metric filter expected by accelerator processing and recording rules. The collector suppresses exporter-pod attribution only for targets discovered in `nvidia-gpu-operator`; using this job label elsewhere does not disable namespace/pod attribution. Do not add a bearer token for the collector ServiceAccount: it is used for Kubernetes discovery, not DCGM authentication. If the exporter requires authentication, configure the monitor's Secret-backed `authorization` or `basicAuth`; TargetAllocator transfers those credentials only over mTLS. Never configure `insecureSkipVerify` or file-backed credential paths. The certificate must chain to the referenced CA and match `serverName`.
+Set `spec.metrics.builtinDCGMScrapeEnabled: false` on a standalone `Monitoring` resource, or `spec.monitoring.metrics.builtinDCGMScrapeEnabled: false` on `DSCInitialization`, when this monitor scrapes the same DCGM targets. Omit the field (or set it to `true`) to retain built-in scraping. The namespace relabel supports namespace-proxy queries. The monitor keeps the `rhoai-accelerator-metrics` job identity, node/component labels, and exactly the DCGM metric names in [ACCELERATOR_METRICS.md](ACCELERATOR_METRICS.md#scraped-dcgm-metrics) before renaming the measurements to `external_DCGM_FI_*`. These measurements remain available for custom queries, but do not produce the built-in accelerator records. The collector suppresses exporter-pod attribution only for targets discovered in `nvidia-gpu-operator`; using this job label elsewhere does not disable namespace/pod attribution. Do not add a bearer token for the collector ServiceAccount: it is used for Kubernetes discovery, not DCGM authentication. If the exporter requires authentication, configure the monitor's Secret-backed `authorization` or `basicAuth`; TargetAllocator transfers those credentials only over mTLS. Never configure `insecureSkipVerify` or file-backed credential paths. The certificate must chain to the referenced CA and match `serverName`.
 
 The DCGM filter includes XID, volatile single-bit and double-bit ECC errors, and clock-event reasons. DCGM exposes legacy and current spellings for XID (`DCGM_FI_DEV_XID_ERRORS` and `DCGM_FI_DEV_XID_ERROR`) and clock-event reasons (`DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` and `DCGM_FI_DEV_CLOCKS_EVENT_REASONS`); both are admitted and normalized by the accelerator recording rules. `accelerator_gpu_clock_throttle_reasons` preserves the raw bitmask, while `accelerator_gpu_clock_throttle_reason` emits one value-1 series for each active reason. Reason names follow NVIDIA's `DCGM_CLOCKS_EVENT_REASON_*` constants: `gpu_idle`, `clocks_setting`, `sw_power_cap`, `hw_slowdown`, `sync_boost`, `sw_thermal`, `hw_thermal`, `hw_power_brake`, and `display_clocks`.
 
-Only the built-in job has trusted model attribution. An isolated receiver requests that job's targets for its own collector replica over TargetAllocator mTLS, checks the discovered GPU-operator namespace and pod name, and refuses redirects. It marks the samples and copies the DCGM exporter's workload namespace and pod; the MonitoringStack promotes them only when both are present. Selected monitors and OTLP inputs cannot set these reserved labels. The TargetAllocator-managed receiver still scrapes the built-in job to preserve allocation, but discards its samples; this costs an extra scrape per allocated target without exporting duplicate DCGM samples. The trust boundary assumes the `nvidia-gpu-operator` namespace, its exporter and the TargetAllocator are trusted; when using HTTP it also assumes a trusted network path. HTTPS monitors remain supported, but their workload attribution is not trusted: disabling the built-in job leaves model GPU attribution unavailable rather than accepting tenant-controlled relabelings. Missing workload labels likewise remain unattributed.
+Only the built-in job has trusted model attribution. An isolated receiver requests that job's targets for its own collector replica over TargetAllocator mTLS, checks the discovered GPU-operator namespace and pod name, and refuses redirects. It marks the samples and copies the DCGM exporter's workload namespace and pod; the MonitoringStack promotes them only when both are present. Selected monitors and OTLP inputs cannot set these reserved labels. The TargetAllocator-managed receiver still scrapes the built-in job to preserve allocation, but discards its samples; this costs one extra exporter request per allocated target every 30 seconds without exporting duplicate DCGM samples. The raw `exported_namespace` and `exported_pod` labels remain forgeable and are never sufficient for billing or model attribution. The trust boundary assumes the `nvidia-gpu-operator` namespace, its exporter and the TargetAllocator are trusted; when using HTTP it also assumes a trusted network path. Custom HTTPS monitors remain supported with nonreserved metric names. Disabling the built-in job leaves built-in accelerator health records and model GPU attribution unavailable rather than accepting tenant-controlled raw names or relabelings. Use `builtinDCGMTLS` for verified HTTPS DCGM collection. Missing workload labels likewise remain unattributed.
 
 When the exporter supplies both workload labels and vLLM request counters are
 available, `accelerator_gpu_utilization_inference` joins them on the canonical
@@ -161,7 +183,46 @@ accelerator_gpu_utilization{
 )
 ```
 
-**Migration:** the isolated built-in scrape does not follow redirects. For an exporter that previously redirected HTTP to HTTPS, configure direct HTTPS using `builtinDCGMTLS`, or use the HTTPS monitor above with the built-in scrape disabled. The latter keeps DCGM collection but does not provide trusted model attribution. Do not leave both enabled for the same target.
+The same identity contract enriches `accelerator_memory_used_bytes_inference`,
+`accelerator_temperature_celsius_inference`, and
+`accelerator_power_usage_watts_inference`. All four retain the device labels and
+original units while adding `llm_isvc_name`: memory is measured in bytes,
+temperature in degrees Celsius, and power in watts. Both receiver-stamped workload
+markers must be nonempty: a collector target's own namespace and pod are not
+evidence of workload allocation. Missing mapping, missing inference identity,
+or multiple inference identities produce no enriched sample. Base device
+records remain available. Allocation follows the exporter's pod mapping; a
+mapped idle device is still allocated, and shared-device visibility depends on
+the exporter's mapping capabilities.
+
+`accelerator_gpu_ecc_sbe_errors_per_second` and
+`accelerator_gpu_ecc_dbe_errors_per_second` apply `rate(...[5m])` directly to the
+exporter's volatile ECC counters before aggregation. These are reset-safe
+five-minute average error rates, measured in errors per second. Prometheus
+`rate` accounts for decreases in the underlying counters as counter resets,
+so a reset does not create a negative error rate. The `*_volatile_total` records
+preserve raw totals and must not be interpreted as error deltas. Fewer than two counter
+samples produce no rate, rather than an invented zero. `accelerator_gpu_xid_errors`
+preserves the last Xid code, a gauge, and must not be summed or differentiated
+as an event count. The [NVIDIA exporter metric definitions](https://github.com/NVIDIA/dcgm-exporter/blob/main/etc/dcp-metrics-included.csv)
+describe the source types; named clock-event reasons follow
+[NVIDIA's DCGM constants](https://github.com/NVIDIA/DCGM/blob/master/dcgmlib/dcgm_fields.h).
+
+The collector's Prometheus exporter adds a lowercase `_total` suffix to
+monotonic ECC counters even though their DCGM names already end in uppercase
+`_TOTAL`. The collector ServiceMonitor restores only
+`DCGM_FI_DEV_ECC_{SBE,DBE}_VOL_TOTAL_total` to the canonical DCGM names before
+rule evaluation, and only when `odh_dcgm_source="verified"`. All unverified `DCGM_FI_*` inputs (including canonical names) are dropped at this shared scrape boundary. Workload and OTLP pipelines strip supplied provenance markers before export, so a tenant cannot opt into this path. Suffix translation remains enabled for other metrics.
+
+These records render from metrics configuration even when no exporter exists;
+an absent source produces no samples. Collection does not enable metrics that
+the administrator's DCGM exporter configuration omits. Performance qualification
+must count aliases and decoded output series separately: each device can add
+up to nine active reason records, in addition to raw failure metrics and ECC
+rate records. Synthetic tests do not establish supported GPU Operator versions
+or replace the required GPU-cluster cardinality and memory soak.
+
+**Migration:** the isolated built-in scrape does not follow redirects. For an exporter that previously redirected HTTP to HTTPS, configure direct HTTPS using `builtinDCGMTLS`, or use the HTTPS monitor above with the built-in scrape disabled. The latter retains measurements under the nonreserved `external_DCGM_FI_*` names for custom queries, but does not feed built-in accelerator health records or model attribution. Existing custom monitors must add that renaming rule; unverified `DCGM_FI_*` inputs are now rejected. Do not leave both enabled for the same target.
 
 ## Action Functions
 
@@ -302,6 +363,8 @@ The [MaaS legacy usage dashboard](https://github.com/opendatahub-io/models-as-a-
 - **Datasource boundary:** model queries migrated to the Data Science datasource must join only series available there. Cross-datasource PromQL joins remain unsupported; the deferred CPU percentage and cluster-wide/admin panels continue to use the OpenShift datasources. GPU/CPU PromQL remains on the OpenShift tenancy datasource; raw `vllm:*` is used for model identity and serving metrics. Cross-stack joins must not move either datasource's resource queries into the other lane.
 
 The federation reader is limited by RBAC to the OpenShift `k8s` Prometheus resource. Kubernetes RBAC does not distinguish `/federate` from other read-only Prometheus API paths, so the collector service account remains a trusted cluster-metrics reader; a stricter path-level boundary requires an authenticated federation proxy.
+
+Workload lifecycle and scheduling health uses a separate curated lane: the collector's `cluster-prometheus-model-resources` federate job selects an exact allowlist of kube-state-metrics families (not a KSM mirror), and `workload-lifecycle-recording-rules.tmpl.yaml` normalizes them into `workload_*` recording rules in the Data Science MonitoringStack. Rules read only series carrying the federation provenance marker, keep `namespace` (and pod `uid` where applicable) for tenancy and generation identity, and do not fabricate samples; absence semantics live in the rule template. Query them through `data-science-prometheus-datasource` with `namespace=`; the recording rules, not the raw families, are the stable contract.
 
 ResourceQuota `used` is quota-accounted requests or limits, not measured CPU consumption. Compare `used` and `hard` for the same quota and resource without adding separate quota objects; `cpu` and `requests.cpu` are aliases in Kubernetes but remain distinct metric label values. Per-model CPU usage versus container limits is a different calculation: join usage and limits by namespace/pod/container, and leave it unavailable when the relevant limits are missing. Container limits do not represent pod-level resource limits or init-container semantics. The collector does not fabricate quota or limit series when OpenShift Monitoring lacks them.
 
