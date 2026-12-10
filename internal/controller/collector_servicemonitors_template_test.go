@@ -202,9 +202,9 @@ func singleEndpoint(t *testing.T, sm unstructured.Unstructured) map[string]any {
 }
 
 // assertReservedNameDrop verifies the __name__ drop regex lists exactly the
-// record names emitted by the accelerator recording-rule templates: both
-// deploy into the Prometheus this ServiceMonitor feeds, so a workload-seeded
-// series carrying any of those names would be summed alongside rule output.
+// record names emitted by the recording-rule templates: they all deploy into
+// the Prometheus this ServiceMonitor feeds, so a workload-seeded series
+// carrying any of those names would be summed alongside rule output.
 // Set equality in both directions keeps the drop honest: a missing name
 // silently reopens the reserved-name hole, an extra name silently drops
 // unrelated workload metrics.
@@ -222,15 +222,14 @@ func assertReservedNameDrop(t *testing.T, regex any) {
 	}
 }
 
-// reservedRecordingRuleNames extracts every record name from the accelerator
-// recording-rule templates, sorted. The raw template text is scanned (not
-// the rendered resources) so names inside template conditionals are covered
-// as well.
+// reservedRecordingRuleNames extracts every record name from the recording-rule
+// templates, sorted. The raw template text is scanned (not the rendered
+// resources) so names inside template conditionals are covered as well.
 func reservedRecordingRuleNames(t *testing.T) []string {
 	t.Helper()
 	recordRE := regexp.MustCompile(`(?m)^\s*- record:\s*(\S+)`)
 	var names []string
-	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate} {
+	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate} {
 		templateBytes, err := resourcesFS.ReadFile(path)
 		if err != nil {
 			t.Fatalf("reading %s: %v", path, err)
