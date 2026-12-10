@@ -87,6 +87,58 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 	}
 }
 
+func TestDCGMMetricRelabelingNormalizesHostname(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	config, found, err := unstructured.NestedMap(collector.Object, "spec", "config")
+	if err != nil || !found {
+		t.Fatalf("collector config must be present in rendered resource: found=%t, error=%v", found, err)
+	}
+	scrapeConfigs, found, err := unstructured.NestedSlice(config, "receivers", "prometheus/trusted_dcgm", "config", "scrape_configs")
+	if err != nil || !found {
+		t.Fatalf("expected DCGM scrape configs in rendered resource: found=%t, error=%v", found, err)
+	}
+
+	var dcgmJob map[string]any
+	for _, rawScrapeConfig := range scrapeConfigs {
+		scrapeConfig, ok := rawScrapeConfig.(map[string]any)
+		if ok && scrapeConfig["job_name"] == "trusted-dcgm-exporter" {
+			dcgmJob = scrapeConfig
+			break
+		}
+	}
+	if dcgmJob == nil {
+		t.Fatal("trusted DCGM scrape config must be present")
+	}
+
+	metricRelabelConfigs, found, err := unstructured.NestedSlice(dcgmJob, "metric_relabel_configs")
+	if err != nil || !found {
+		t.Fatalf("DCGM metric relabel configs must be present: found=%t, error=%v", found, err)
+	}
+
+	var normalized, dropped bool
+	for _, rawRule := range metricRelabelConfigs {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			t.Fatalf("DCGM metric relabel rule has unexpected type: %T", rawRule)
+		}
+		if rule["action"] == "replace" && rule["target_label"] == "hostname" {
+			sourceLabels, sourceLabelsOK := rule["source_labels"].([]any)
+			normalized = sourceLabelsOK &&
+				slices.Equal(sourceLabels, []any{"Hostname"}) &&
+				rule["regex"] == "(.+)"
+		}
+		if rule["action"] == "labeldrop" && rule["regex"] == "^Hostname$" {
+			dropped = true
+		}
+	}
+	if !normalized {
+		t.Error("trusted DCGM scrape must copy non-empty legacy Hostname into canonical hostname")
+	}
+	if !dropped {
+		t.Error("trusted DCGM scrape must drop the legacy Hostname label after normalization")
+	}
+}
+
 func TestPrometheusScrapeConfigContainsDCGMAndModelResourceJobs(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	jobs := renderedPrometheusScrapeJobs(t, collector)
@@ -130,36 +182,63 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(params) != 5 {
-		t.Fatalf("federation job must have exactly five metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
+	if err != nil || !found || len(params) != 15 {
+		t.Fatalf("federation job must have exactly fifteen metric matchers with attribution enabled: found=%t params=%v error=%v", found, params, err)
 	}
 	for _, want := range []string{
 		`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"}`,
 		`{__name__="kube_resourcequota", resource=~"cpu|requests[.]cpu|limits[.]cpu", type=~"hard|used"}`,
 		`{__name__="kube_pod_container_resource_limits", resource="cpu", unit="core"}`,
-		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
+		`{__name__=~"kube_deployment_(spec_replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
+		`{__name__=~"kube_statefulset_(replicas|status_replicas_available|status_replicas_ready|status_replicas_updated)"}`,
+		`{__name__=~"kube_pod_status_(phase|ready|unschedulable|scheduled_time|unscheduled_time)"}`,
+		`{__name__=~"kube_pod_container_status_(restarts_total|waiting_reason|terminated_reason|last_terminated_reason)"}`,
+		`{__name__="kube_pod_start_time"}`,
 		`{__name__="kube_pod_owner"}`,
+		`{__name__="kube_replicaset_owner"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
+		`{__name__="kuberay_cluster_info", owner_kind="RayJob"}`,
+		`{__name__=~"kueue_cluster_queue_resource_usage|` +
+			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
+			`kueue_local_queue_resource_usage|` +
+			`kueue_local_queue_unadmitted_workloads"}`,
 	} {
 		if !slices.Contains(params, want) {
 			t.Errorf("federation job is missing matcher %q: %v", want, params)
 		}
 	}
+	if len(params) != 15 {
+		t.Errorf("federation job must federate exactly the curated model-resource, lifecycle, and attribution families with attribution enabled: params=%v", params)
+	}
 
-	// The Kueue/pod-owner matchers feed recording rules gated on the
-	// attribution condition; with the built-in DCGM scrape disabled those
-	// rules do not exist, so federating the series is pure ingestion cost.
+	// The Kueue matcher is gated; lifecycle and ownership matchers are
+	// unconditional because those rules deploy whenever metrics storage exists.
 	disabled := renderCollectorTemplateWithDCGMScrapeEnabled(t, false)
 	disabledJob := renderedPrometheusScrapeJobsForReceiver(t, disabled, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	disabledParams, found, err := unstructured.NestedStringSlice(disabledJob, "params", "match[]")
 	if err != nil || !found {
 		t.Fatalf("federation job must keep its matchers with attribution disabled: found=%t error=%v", found, err)
 	}
-	if len(disabledParams) != 3 {
-		t.Fatalf("federation job must only keep the CPU/quota matchers with attribution disabled: params=%v", disabledParams)
+	if len(disabledParams) != 10 {
+		t.Fatalf("federation job must only drop the Kueue label matcher with attribution disabled: params=%v", disabledParams)
+	}
+	if slices.Contains(disabledParams, `{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`) {
+		t.Errorf("federation job must not pull Kueue attribution labels with attribution disabled: %v", disabledParams)
+	}
+	for _, want := range []string{`{__name__="kube_pod_owner"}`, `{__name__="kube_replicaset_owner"}`, `{__name__="kube_pod_start_time"}`} {
+		if !slices.Contains(disabledParams, want) {
+			t.Errorf("federation job must keep the lifecycle/ownership matcher %q with attribution disabled: %v", want, disabledParams)
+		}
 	}
 	for _, absent := range []string{
-		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_cluster_queue_name=~".+"}`,
-		`{__name__="kube_pod_owner"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name=~".+"}`,
+		`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name=~".+"}`,
+		`{__name__=~"kueue_cluster_queue_resource_usage|` +
+			`kueue_cluster_queue_nominal_quota|kueue_local_queue_admission_fair_sharing_usage|` +
+			`kueue_local_queue_resource_usage|` +
+			`kueue_local_queue_unadmitted_workloads"}`,
 	} {
 		if slices.Contains(disabledParams, absent) {
 			t.Errorf("federation job must not pull attribution series with attribution disabled: %v", disabledParams)
@@ -1072,8 +1151,10 @@ func TestDCGMMetricRelabelingPreservesDRAAttributionLabels(t *testing.T) {
 		if !ok {
 			t.Fatal("DCGM metric relabel rule has unexpected type")
 		}
-		if rule["action"] == "labeldrop" && rule["regex"] != `odh[^a-zA-Z0-9]+dcgm[^a-zA-Z0-9]+.*` {
-			t.Errorf("only internal provenance labels may be dropped: %v", rule)
+		if rule["action"] == "labeldrop" &&
+			rule["regex"] != `odh[^a-zA-Z0-9]+dcgm[^a-zA-Z0-9]+.*` &&
+			rule["regex"] != `^Hostname$` {
+			t.Errorf("only internal provenance or legacy hostname labels may be dropped: %v", rule)
 		}
 		for _, label := range []string{"pod", "namespace", "dra_claim_name"} {
 			if rule["target_label"] == label {

@@ -115,6 +115,11 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 			{record: "accelerator_vllm_inference_identity", expr: `(count by(namespace,pod,llm_isvc_name) (vllm:request_success_total{llm_isvc_name!=""}) > bool 0)`},
 			{record: "accelerator_vllm_inference_identity_count", expr: `count by(namespace,pod) (accelerator_vllm_inference_identity)`},
 			{record: "accelerator_gpu_utilization_inference", expr: wantInferenceExpr},
+			{record: "accelerator_memory_used_bytes_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_memory_used_bytes", 1)},
+			{record: "accelerator_temperature_celsius_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_temperature_celsius", 1)},
+			{record: "accelerator_power_usage_watts_inference", expr: strings.Replace(wantInferenceExpr, "accelerator_gpu_utilization", "accelerator_power_usage_watts", 1)},
+			{record: "accelerator_gpu_ecc_sbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_SBE_VOL_TOTAL[5m])"},
+			{record: "accelerator_gpu_ecc_dbe_errors_per_second", expr: "rate(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m])"},
 		}
 		if len(rules) != len(wantRules) {
 			t.Fatalf("expected %d accelerator recording rules, got %d", len(wantRules), len(rules))
@@ -165,10 +170,11 @@ func TestAcceleratorRecordingRulesTemplateContract(t *testing.T) {
 }
 
 type attributionRuleSpec struct {
-	record  string
-	expr    string
-	labels  map[string]string
-	noLabel bool
+	record   string
+	expr     string
+	contains []string
+	labels   map[string]string
+	noLabel  bool
 }
 
 type attributionGroupSpec struct {
@@ -203,20 +209,51 @@ func wantAttributionGroups() []attributionGroupSpec {
 			rules: []attributionRuleSpec{
 				{
 					record: "accelerator_gpu_hours_allocated",
-					expr: `max by (namespace, pod, modelName, UUID, gpu, Hostname, node) ` +
+					expr: `max by (namespace, pod, modelName, UUID, gpu, hostname, node) ` +
 						`((count_over_time(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) > bool 0) ` +
 						`and (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}) ` +
-						`== on (UUID, gpu, Hostname, node) group_left ` +
-						`max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
+						`== on (UUID, gpu, hostname, node) group_left ` +
+						`max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_DEV_GPU_UTIL{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
 					record: "accelerator_gpu_hours_utilized",
-					expr: `max by (namespace, pod, modelName, UUID, gpu, Hostname, node) ` +
+					expr: `max by (namespace, pod, modelName, UUID, gpu, hostname, node) ` +
 						`(avg_over_time(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}[45s]) ` +
 						`and (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}) ` +
-						`== on (UUID, gpu, Hostname, node) group_left ` +
-						`max by (UUID, gpu, Hostname, node) (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
+						`== on (UUID, gpu, hostname, node) group_left ` +
+						`max by (UUID, gpu, hostname, node) (timestamp(DCGM_FI_PROF_GR_ENGINE_ACTIVE{odh_dcgm_source="verified", odh_dcgm_workload_namespace!="", odh_dcgm_workload_pod!=""}))))`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_memory_allocated_bytes",
+					contains: []string{
+						"DCGM_FI_DEV_FB_USED",
+						"DCGM_FI_DEV_FB_FREE",
+						"count_over_time",
+						"[45s]",
+						`odh_dcgm_source="verified"`,
+					},
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_memory_used_bytes",
+					contains: []string{
+						"DCGM_FI_DEV_FB_USED",
+						"count_over_time",
+						"[45s]",
+						`odh_dcgm_source="verified"`,
+					},
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_power_usage_watts",
+					contains: []string{
+						"DCGM_FI_DEV_POWER_USAGE",
+						"count_over_time",
+						"[45s]",
+						`odh_dcgm_source="verified"`,
+					},
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 			},
@@ -225,20 +262,36 @@ func wantAttributionGroups() []attributionGroupSpec {
 			name: "rhoai.accelerator.attribution_enrichment",
 			rules: []attributionRuleSpec{
 				{
+					record: "accelerator_kueue_local_queue_cluster_queue",
+					contains: []string{
+						"kueue_local_queue_admission_fair_sharing_usage",
+						"label_kueue_x_k8s_io_local_queue_name",
+						"label_kueue_x_k8s_io_cluster_queue_name",
+					},
+					noLabel: true,
+				},
+				{
+					record: "accelerator_kueue_pod_queue",
+					contains: []string{
+						"kube_pod_labels",
+						"accelerator_kueue_local_queue_cluster_queue",
+						"label_kueue_x_k8s_io_queue_name",
+					},
+					noLabel: true,
+				},
+				{
 					record: "accelerator_gpu_hours_allocated_kueue",
-					expr: `(accelerator_gpu_hours_allocated * on (namespace, pod) group_left ` +
-						`(label_kueue_x_k8s_io_cluster_queue_name, label_kueue_x_k8s_io_local_queue_name) ` +
-						`kube_pod_labels{odh_federation_source="model-resources", ` +
-						`label_kueue_x_k8s_io_cluster_queue_name=~".+"}) or ` +
-						`(accelerator_gpu_hours_allocated unless on (namespace, pod) ` +
-						`kube_pod_labels{odh_federation_source="model-resources", ` +
-						`label_kueue_x_k8s_io_cluster_queue_name=~".+"})`,
+					contains: []string{
+						"accelerator_gpu_hours_allocated",
+						"accelerator_kueue_pod_queue",
+						"unless on (namespace, pod)",
+					},
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 				{
 					record: "accelerator_pod_owner",
-					expr: `sum by (namespace, pod, owner_kind, owner_name) ` +
-						`(kube_pod_owner{odh_federation_source="model-resources"} ` +
+					expr: `max by (namespace, pod, owner_kind, owner_name) ` +
+						`(kube_pod_owner{odh_federation_source="model-resources", owner_is_controller="true"} ` +
 						`and on (namespace, pod) (count by (namespace, pod) (accelerator_gpu_hours_allocated)))`,
 					noLabel: true,
 				},
@@ -275,6 +328,86 @@ func wantAttributionGroups() []attributionGroupSpec {
 				{
 					record: "accelerator_gpu_hours_utilized_by_namespace",
 					expr:   `sum by (namespace) (accelerator_gpu_hours_utilized)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_namespace_cohort",
+					contains: []string{
+						"accelerator_gpu_hours_allocated_kueue",
+						"kueue_cluster_queue_resource_usage",
+						"cohort",
+					},
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_namespace_gpu_tier",
+					contains: []string{
+						"accelerator_gpu_hours_allocated_kueue",
+						"kueue_cluster_queue_resource_usage",
+						"gpu_tier",
+						"flavor",
+					},
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_beyond_quota_by_namespace",
+					contains: []string{
+						"kueue_cluster_queue_resource_usage",
+						"kueue_cluster_queue_nominal_quota",
+						"clamp_min",
+						"sum by (cluster_queue, cohort, flavor)",
+					},
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record:   "accelerator_gpu_hours_active_by_namespace",
+					contains: []string{"accelerator_gpu_hours_utilized"},
+					labels:   map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_idle_by_namespace",
+					expr: `sum by (namespace) ` +
+						`(clamp_min((accelerator_gpu_hours_allocated ` +
+						`- on (namespace, pod, modelName, UUID, gpu, hostname, node) ` +
+						`accelerator_gpu_hours_utilized), 0))`,
+					contains: []string{
+						"accelerator_gpu_hours_allocated",
+						"accelerator_gpu_hours_utilized",
+					},
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_memory_allocated_bytes_by_namespace",
+					expr:   `sum by (namespace) (accelerator_gpu_memory_allocated_bytes)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_memory_used_bytes_by_namespace",
+					expr:   `sum by (namespace) (accelerator_gpu_memory_used_bytes)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_power_usage_watts_by_namespace",
+					expr:   `sum by (namespace) (accelerator_gpu_power_usage_watts)`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_energy_watt_seconds_by_namespace",
+					expr:   `accelerator_gpu_power_usage_watts_by_namespace * 15`,
+					labels: map[string]string{"vendor": "nvidia"},
+				},
+				{
+					record: "accelerator_gpu_hours_allocated_by_namespace_workload_type",
+					contains: []string{
+						"accelerator_gpu_hours_allocated",
+						"accelerator_pod_owner",
+						"workload_type",
+						"PyTorchJob",
+						"trainer.kubeflow.org/v1alpha1/TrainJob",
+						"RayJob",
+						"RayCluster",
+						"kuberay_cluster_info",
+					},
 					labels: map[string]string{"vendor": "nvidia"},
 				},
 			},
@@ -378,8 +511,17 @@ func assertAttributionRuleGroups(t *testing.T, resources []unstructured.Unstruct
 				t.Errorf("group %q: recording rule %q is missing", wantGroup.name, want.record)
 				continue
 			}
-			if rule["expr"] != want.expr {
+			if want.expr != "" && rule["expr"] != want.expr {
 				t.Errorf("recording rule %q: want expr=%q, got %#v", want.record, want.expr, rule["expr"])
+			}
+			expr, ok := rule["expr"].(string)
+			if !ok {
+				t.Errorf("recording rule %q has non-string expression %#v", want.record, rule["expr"])
+			}
+			for _, fragment := range want.contains {
+				if !strings.Contains(expr, fragment) {
+					t.Errorf("recording rule %q expression must contain %q, got %q", want.record, fragment, expr)
+				}
 			}
 			wantLabels := want.expectedLabels(clusterName)
 			rawLabels, hasLabels := rule["labels"]
@@ -436,6 +578,122 @@ func TestAcceleratorAttributionRulesTemplateContract(t *testing.T) {
 	})
 }
 
+func TestWorkloadLifecycleRulesTemplateContract(t *testing.T) {
+	renderData := func(clusterName string) map[string]any {
+		return map[string]any{
+			"ClusterName": clusterName,
+			"Namespace":   testMonitoringNamespace,
+		}
+	}
+	wantGroups := []string{
+		"rhoai.workload.ownership",
+		"rhoai.workload.pod_lifecycle",
+		"rhoai.workload.replica_health",
+	}
+	wantRecords := []string{
+		"workload_available_replicas",
+		"workload_container_last_terminated_reason",
+		"workload_container_restarts_total",
+		"workload_container_terminated",
+		"workload_container_waiting_reason",
+		"workload_desired_replicas",
+		"workload_pod_owner",
+		"workload_pod_pending_seconds",
+		"workload_pod_phase",
+		"workload_pod_ready",
+		"workload_pod_scheduled_time",
+		"workload_pod_start_time",
+		"workload_pod_unschedulable",
+		"workload_pod_workload",
+		"workload_ready_replicas",
+		"workload_replicaset_owner",
+		"workload_updated_replicas",
+	}
+	slices.Sort(wantRecords)
+
+	assertRules := func(t *testing.T, resources []unstructured.Unstructured, clusterName string) {
+		t.Helper()
+		if len(resources) != 1 {
+			t.Fatalf("expected one PrometheusRule, got %d resources", len(resources))
+		}
+		rule := resources[0]
+		if rule.GetKind() != "PrometheusRule" || rule.GetName() != "data-science-workload-lifecycle-recording-rules" {
+			t.Fatalf("unexpected resource %s/%s", rule.GetKind(), rule.GetName())
+		}
+		if rule.GetNamespace() != testMonitoringNamespace {
+			t.Errorf("PrometheusRule must deploy into the monitoring namespace, got %q", rule.GetNamespace())
+		}
+		groups, found, err := unstructured.NestedSlice(rule.Object, "spec", "groups")
+		if err != nil || !found {
+			t.Fatalf("recording rule groups: found=%t error=%v", found, err)
+		}
+		gotGroups := make([]string, 0, len(groups))
+		var gotRecords []string
+		for _, rawGroup := range groups {
+			group, ok := rawGroup.(map[string]any)
+			if !ok {
+				t.Fatalf("group has unexpected type %T", rawGroup)
+			}
+			groupName, ok := group["name"].(string)
+			if !ok {
+				t.Fatalf("group name has unexpected type %T", group["name"])
+			}
+			gotGroups = append(gotGroups, groupName)
+			rawRules, ok := group["rules"].([]any)
+			if !ok || len(rawRules) == 0 {
+				t.Fatalf("group %v has no rules", groupName)
+			}
+			for _, rawRule := range rawRules {
+				record, ok := rawRule.(map[string]any)
+				if !ok {
+					t.Fatalf("rule has unexpected type %T", rawRule)
+				}
+				recordName, ok := record["record"].(string)
+				if !ok {
+					t.Fatalf("record name has unexpected type %T", record["record"])
+				}
+				gotRecords = append(gotRecords, recordName)
+				if expr, _ := record["expr"].(string); !strings.Contains(expr, "namespace") {
+					t.Errorf("recording rule %v must keep namespace identity: %q", record["record"], expr)
+				}
+				if strings.HasPrefix(recordName, "workload_pod_") || strings.HasPrefix(recordName, "workload_container_") {
+					if expr, _ := record["expr"].(string); !strings.Contains(expr, "uid") {
+						t.Errorf("recording rule %v must keep pod generation identity (uid): %q", record["record"], expr)
+					}
+				}
+				labels, hasLabels := record["labels"].(map[string]any)
+				if clusterName == "" {
+					if hasLabels {
+						t.Errorf("recording rule %v must carry no static labels without a cluster name, got %#v", record["record"], labels)
+					}
+					continue
+				}
+				if !hasLabels || !reflect.DeepEqual(labels, map[string]any{"cluster": clusterName}) {
+					t.Errorf("recording rule %v must carry only the cluster label, got %#v", record["record"], record["labels"])
+				}
+			}
+		}
+		slices.Sort(gotGroups)
+		if !slices.Equal(gotGroups, wantGroups) {
+			t.Errorf("unexpected rule groups: got %v, want %v", gotGroups, wantGroups)
+		}
+		slices.Sort(gotRecords)
+		if !slices.Equal(gotRecords, wantRecords) {
+			t.Errorf("unexpected recording rules: got %v, want %v", gotRecords, wantRecords)
+		}
+	}
+
+	t.Run("renders the curated workload lifecycle rules", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, WorkloadLifecycleRulesTemplate, renderData(""))
+		assertRules(t, resources, "")
+	})
+
+	t.Run("adds the cluster label to every rule when a cluster name is set", func(t *testing.T) {
+		resources := renderObservabilityTemplate(t, WorkloadLifecycleRulesTemplate, renderData("hub-spoke-1"))
+		assertRules(t, resources, "hub-spoke-1")
+	})
+}
+
 func stringMap(in map[string]string) map[string]any {
 	out := make(map[string]any, len(in))
 	for k, v := range in {
@@ -474,6 +732,7 @@ func TestDeployMonitoringStackWithQuerierIncludesTelemetryResources(t *testing.T
 		AlertmanagerRouteTemplate,
 		AcceleratorRecordingRulesTemplate,
 		AcceleratorAttributionRulesTemplate,
+		WorkloadLifecycleRulesTemplate,
 		PrometheusRouteTemplate,
 		PrometheusServiceOverrideTemplate,
 		PrometheusNetworkPolicyTemplate,
