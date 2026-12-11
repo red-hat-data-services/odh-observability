@@ -17,8 +17,8 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-model-resources"]
 	matchers, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
-	if err != nil || !found || len(matchers) != 15 {
-		t.Fatalf("expected fifteen federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
+	if err != nil || !found || len(matchers) != 23 {
+		t.Fatalf("expected twenty-three federation matchers: found=%t matchers=%v error=%v", found, matchers, err)
 	}
 	matcherWithPrefix := func(prefix string) string {
 		for _, matcher := range matchers {
@@ -34,12 +34,20 @@ func TestPromtoolModelResourceFederationSelectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	replacer := strings.NewReplacer(
-		"@@CPU_USAGE_MATCHER@@", matcherWithPrefix(`{__name__="node_namespace_pod_container`),
+		"@@CPU_USAGE_MATCHER@@", matcherWithPrefix(`{__name__="node_namespace_pod_container:container_cpu_usage_seconds_total:sum_irate"`),
+		"@@MEMORY_USAGE_MATCHER@@", matcherWithPrefix(`{__name__="node_namespace_pod_container:container_memory_working_set_bytes"`),
 		"@@QUOTA_MATCHER@@", matcherWithPrefix(`{__name__="kube_resourcequota`),
 		"@@CONTAINER_LIMIT_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_limits`),
+		"@@CPU_REQUEST_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_requests", resource="cpu"`),
+		"@@MEMORY_REQUEST_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_requests", resource="memory"`),
+		"@@MEMORY_LIMIT_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_container_resource_limits", resource="memory"`),
 		"@@POD_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels`),
 		"@@POD_LOCAL_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_kueue_x_k8s_io_local_queue_name`),
 		"@@POD_QUEUE_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_kueue_x_k8s_io_queue_name`),
+		"@@POD_APP_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_app_kubernetes_io_name`),
+		"@@POD_RHOAI_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_rhoai_opendatahub_io_application`),
+		"@@POD_KSERVE_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_serving_kserve_io_inferenceservice`),
+		"@@POD_LLM_KSERVE_LABELS_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_labels", label_serving_kserve_io_llminferenceservice`),
 		"@@POD_OWNER_MATCHER@@", matcherWithPrefix(`{__name__="kube_pod_owner"`),
 		"@@REPLICASET_OWNER_MATCHER@@", matcherWithPrefix(`{__name__="kube_replicaset_owner"`),
 		"@@DEPLOYMENT_MATCHER@@", matcherWithPrefix(`{__name__=~"kube_deployment_`),
