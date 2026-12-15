@@ -179,11 +179,10 @@ spec:
                   target_label: job
               metric_relabel_configs:
                 - source_labels: [__name__]
-                  # Keep both the legacy and current DCGM field names for XID
-                  # and clock-event reasons. DCGM treats the legacy names as
-                  # aliases, but exporter versions expose one spelling or the
-                  # other depending on their metric configuration.
-                  regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_FI_DEV_CLOCKS_EVENT_REASONS)'
+                  # Keep both XID spellings and the exporter-owned,
+                  # label-based clock-event metric. Current DCGM Exporter
+                  # versions reject the raw clock-event bitmask field.
+                  regex: '(DCGM_FI_DEV_GPU_TEMP|DCGM_FI_DEV_GPU_UTIL|DCGM_FI_PROF_GR_ENGINE_ACTIVE|DCGM_FI_DEV_MEM_COPY_UTIL|DCGM_FI_DEV_FB_USED|DCGM_FI_DEV_FB_FREE|DCGM_FI_DEV_POWER_USAGE|DCGM_FI_DEV_SM_CLOCK|DCGM_FI_DEV_MEM_CLOCK|DCGM_FI_DEV_XID_ERRORS|DCGM_FI_DEV_XID_ERROR|DCGM_FI_DEV_ECC_SBE_VOL_TOTAL|DCGM_FI_DEV_ECC_DBE_VOL_TOTAL|DCGM_FI_DEV_CLOCK_THROTTLE_REASONS|DCGM_EXP_CLOCK_EVENTS_COUNT)'
                   action: keep
                 # DCGM Exporter has emitted both Hostname and hostname over
                 # time. Normalize the legacy spelling before recording rules
@@ -228,6 +227,9 @@ spec:
               scrape_timeout: 10s
               scheme: https
               metrics_path: /federate
+              # Preserve upstream sample timestamps so a stale source series
+              # returned by federation cannot be refreshed as new data.
+              honor_timestamps: true
               params:
                 'match[]':
                   # Per-container CPU usage in cores, calculated by the
@@ -304,6 +306,18 @@ spec:
                 - action: replace
                   target_label: odh_federation_source
                   replacement: model-resources
+                # OpenShift Monitoring uses the scrape target namespace for
+                # Kueue metrics and preserves the LocalQueue namespace as
+                # exported_namespace when those labels collide. Normalize
+                # only the trusted LocalQueue metric families before they
+                # reach the recording rules; the scoped matcher prevents
+                # unrelated exported_namespace labels from changing tenant
+                # identity.
+                - source_labels: [__name__, exported_namespace]
+                  regex: '^kueue_local_queue_(admission_fair_sharing_usage|resource_usage|unadmitted_workloads);(.+)$'
+                  target_label: namespace
+                  replacement: '$2'
+                  action: replace
                 # The service can load-balance between Prometheus replicas.
                 # Drop source replica identity so it does not become another
                 # aggregation dimension. Models dashboard queries also max
@@ -314,7 +328,43 @@ spec:
               static_configs:
                 - targets:
                     - prometheus-k8s.openshift-monitoring.svc:9091
-      {{- end }}
+            - job_name: 'cluster-prometheus-workload-platform-context'
+              # Keep platform-context inputs separate so their high-cardinality
+              # source labels can be reduced before they enter the tenant store.
+              scrape_interval: 30s
+              scrape_timeout: 10s
+              scheme: https
+              metrics_path: /federate
+              # Preserve upstream sample timestamps so a stale source series
+              # returned by federation cannot be refreshed as new data.
+              honor_timestamps: true
+              params:
+                'match[]':
+                  - '{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}'
+                  - '{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}'
+                  - '{__name__=~"container_network_(receive|transmit)_(bytes|errors|packets_dropped)_total", namespace=~".+", pod=~".+", interface=~".+"}'
+              bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+              tls_config:
+                ca_file: /var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
+                server_name: prometheus-k8s.openshift-monitoring.svc
+              honor_labels: true
+              metric_relabel_configs:
+                - action: replace
+                  target_label: odh_federation_source
+                  replacement: model-resources
+                - action: labeldrop
+                  regex: 'prometheus(_replica)?'
+                # kube_pod_info carries host/pod IPs, ownership, and other
+                # metadata that must not enter the tenant Prometheus.
+                # Recording rules need only these identity dimensions. This
+                # also prevents cAdvisor IDs, images, container names, and
+                # scrape metadata from entering the tenant Prometheus.
+                - action: labelkeep
+                  regex: '__name__|namespace|pod|uid|node|interface|reason|odh_federation_source'
+              static_configs:
+                - targets:
+                    - prometheus-k8s.openshift-monitoring.svc:9091
+       {{- end }}
       otlp:
         protocols:
           grpc:
@@ -506,6 +556,12 @@ spec:
         # here for the default 5m after the platform Prometheus stops
         # supplying them.
         metric_expiration: 90s
+        # This endpoint contains only trusted federated samples. Preserve
+        # their source timestamps so recording rules can distinguish an old
+        # UID-less counter returned by federation's lookback window from a
+        # sample collected from the replacement pod. The shared workload
+        # exporter above deliberately does not enable this.
+        send_timestamps: true
       {{- end }}
       {{- if .MetricsExporterNames }}
       {{- range .MetricsExporterNames }}

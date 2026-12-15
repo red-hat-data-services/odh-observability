@@ -37,9 +37,10 @@ The shipped path is:
    The TargetAllocator-managed allocation receiver performs one additional
    scrape for trusted attribution; that receiver discards its samples, so the
    extra request does not create duplicate exported series.
-4. The collector keeps only the 15 `DCGM_FI_*` names in this catalog. GPU
-   utilization and memory-copy utilization are converted from exporter
-   percentages to ratios in the collector; their metric names are unchanged.
+4. The collector keeps the 14 `DCGM_FI_*` names and the exporter-owned
+   `DCGM_EXP_CLOCK_EVENTS_COUNT` metric in this catalog. GPU utilization and
+   memory-copy utilization are converted from exporter percentages to ratios
+   in the collector; their metric names are unchanged.
 5. When metrics storage is configured, the Data Science MonitoringStack stores
    the resulting series and evaluates the `accelerator_*` recording rules
    described below. With exporters-only metrics configuration, the collector
@@ -61,13 +62,15 @@ the corresponding fields. The certified GPU Operator `v25.10` baseline uses
 - `DCGM_FI_DEV_MEM_CLOCK`
 - `DCGM_FI_DEV_XID_ERRORS`
 
-The default file comments out the volatile ECC fields and omits the
-clock-reason fields; the collector still admits those names so an administrator
-can enable them with a custom CSV. The legacy `DCGM_FI_DEV_XID_ERROR` spelling
-and the alternate clock-reason spelling remain allowlisted for exporter
-versions that use those names. During live validation, GPU Operator 26.7.3
-emitted the original nine fields; the XID, ECC, and clock-reason fields were
-admitted by the collector but absent from that cluster's custom CSV.
+The default file comments out the volatile ECC fields and the exporter-owned
+clock-event count. A custom CSV can enable those metrics. Current DCGM Exporter
+versions use `DCGM_EXP_CLOCK_EVENTS_COUNT` for clock events; do not configure
+`DCGM_FI_DEV_CLOCKS_EVENT_REASONS`, which is rejected by those versions. The
+collector also admits the legacy `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` and
+`DCGM_FI_DEV_XID_ERROR` spellings for older exporters. During live validation,
+GPU Operator 26.7.3 emitted the original nine fields; the XID, ECC, and
+clock-event metrics were admitted by the collector but absent from that
+cluster's custom CSV.
 
 The built-in scrape is enabled by default when `spec.metrics` is configured.
 To supply an administrator-owned `ServiceMonitor` or `PodMonitor` instead,
@@ -364,12 +367,13 @@ applicable.
   increase(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[1h])
   ```
 
-### `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS`
+### `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` (legacy exporters)
 
 - **Type:** gauge.
 - **Unit:** integer bitmask; not a duration or percentage.
 - **Value domain:** non-negative bitmask. Set bits represent active DCGM
-  clock-throttle reasons.
+  clock-throttle reasons. Current DCGM Exporter versions reject this raw field;
+  they expose the exporter-owned `DCGM_EXP_CLOCK_EVENTS_COUNT` instead.
 - **PromQL examples:**
 
   ```promql
@@ -380,27 +384,38 @@ applicable.
   max by (node) (DCGM_FI_DEV_CLOCK_THROTTLE_REASONS)
   ```
 
-### `DCGM_FI_DEV_CLOCKS_EVENT_REASONS`
+### `DCGM_EXP_CLOCK_EVENTS_COUNT`
 
 - **Type:** gauge.
-- **Unit:** integer bitmask; not a duration or percentage.
-- **Value domain:** non-negative bitmask. This is the current/alternate
-  spelling of the clock-event-reason field.
+- **Unit:** number of clock-event samples observed during the configured
+  window; it is not a duration, percentage, unique-incident count, or
+  transition count.
+- **Value domain:** non-negative integer. Samples are grouped by the
+  `clock_event` label and include `window_size_in_ms`. When no recognized event
+  is active, the exporter emits no reason-labeled series; a zero series without
+  `clock_event` can represent a window with no source sample.
 - **PromQL examples:**
 
   ```promql
-  DCGM_FI_DEV_CLOCKS_EVENT_REASONS{node="gpu-node-0",gpu="0"}
+  DCGM_EXP_CLOCK_EVENTS_COUNT{node="gpu-node-0",gpu="0",clock_event="power_cap"}
   ```
 
   ```promql
-  max by (node) (DCGM_FI_DEV_CLOCKS_EVENT_REASONS)
+  max by (node, clock_event) (DCGM_EXP_CLOCK_EVENTS_COUNT)
   ```
 
-The recording rules normalize the two XID spellings into
-`accelerator_gpu_xid_errors`. They normalize the two clock-reason spellings
-into `accelerator_gpu_clock_throttle_reasons`, then expose one value-`1`
-series per active reason as `accelerator_gpu_clock_throttle_reason` with
-`reason` in this domain:
+NVIDIA documents this exporter-owned gauge and its clock-event labels in the
+[DCGM Exporter metrics reference](https://docs.nvidia.com/datacenter/dcgm/latest/reference/dcgm-exporter-metrics.html).
+
+The recording rules preserve the window counts as
+`accelerator_gpu_clock_event_observations`. They turn positive counts into one
+value-`1` series per active reason as `accelerator_gpu_clock_throttle_reason`,
+mapping NVIDIA's `power_cap` label to the existing `sw_power_cap` name. The
+legacy raw bitmask, when present, continues to be recorded as
+`accelerator_gpu_clock_throttle_reasons` and decoded into the same reason
+series. No bitwise operation is applied to `DCGM_EXP_CLOCK_EVENTS_COUNT`.
+The XID aliases are normalized into `accelerator_gpu_xid_errors`. Reason names
+in `accelerator_gpu_clock_throttle_reason` are:
 
 `gpu_idle`, `clocks_setting`, `sw_power_cap`, `hw_slowdown`, `sync_boost`,
 `sw_thermal`, `hw_thermal`, `hw_power_brake`, `display_clocks`.
@@ -416,6 +431,7 @@ These are Prometheus recording rules, not additional scrape inputs:
 - `accelerator_gpu_xid_errors`
 - `accelerator_gpu_ecc_sbe_volatile_total`
 - `accelerator_gpu_ecc_dbe_volatile_total`
+- `accelerator_gpu_clock_event_observations`
 - `accelerator_gpu_clock_throttle_reasons`
 - `accelerator_gpu_clock_throttle_reason`
 - `accelerator_vllm_inference_identity`
@@ -587,7 +603,9 @@ seconds and uses only federated series carrying the
    mapping source. If a LocalQueue temporarily reports more than one
    ClusterQueue, the mapping is treated as ambiguous and omitted until it
    becomes unique; this prevents a many-to-many attribution join during
-   LocalQueue recreation.
+   LocalQueue recreation. If neither mapping metric is available, a
+   queue-name-only Pod remains unassigned to a ClusterQueue; the rules do not
+   infer that relationship from ResourceFlavor usage.
 3. ClusterQueue resource metrics add `cohort` and `flavor` dimensions:
    `kueue_cluster_queue_resource_usage` is selected for
    `resource="nvidia.com/gpu"`. These resource-level metrics are optional in
@@ -615,6 +633,16 @@ kueue_local_queue_resource_usage
 kueue_local_queue_unadmitted_workloads
 ```
 
+The federation receiver normalizes the namespace on LocalQueue-scoped Kueue
+metrics before the attribution rules join them to tenant GPU metrics. With
+the default Kueue ServiceMonitor, the scrape target namespace can occupy
+`namespace` while the LocalQueue's actual namespace is preserved as
+`exported_namespace`. For the trusted LocalQueue metric families,
+`exported_namespace` is promoted back to `namespace`; metrics that already
+carry the canonical LocalQueue namespace are left unchanged. This
+normalization applies to LocalQueue resource usage and to the
+LocalQueue-to-ClusterQueue admission mapping.
+
 The kube-state-metrics Pod metric must be configured with a label allowlist
 that includes the Kueue Pod labels, for example
 `kueue.x-k8s.io/cluster-queue-name`,
@@ -623,10 +651,18 @@ that includes the Kueue Pod labels, for example
 `kube_pod_labels`. Separately, the Kueue ServiceMonitor must scrape the
 admission and resource metrics, and Kueue's `AssignQueueLabelsForPods`
 feature must be enabled for Kueue to write the admission labels onto Pods.
-The Distributed Workloads team should validate these settings in the target
-RHOAI release. If the admission metric is absent, direct Kueue Pod labels
-remain supported; if both paths are absent, the rules degrade to the core
-metric.
+The Kueue `LocalQueueMetrics` feature gate must also be enabled for the
+LocalQueue metric families to exist. The preferred
+`kueue_local_queue_admission_fair_sharing_usage` source additionally requires
+Admission Fair Sharing; the
+`kueue_local_queue_unadmitted_workloads` fallback requires
+`UnadmittedWorkloadsObservability`. These gates are enabled by default in the
+supported Kueue releases used by the Red Hat Kueue Operator, but an operator
+configuration can disable them. If the admission metric is absent, direct
+Kueue Pod labels remain supported; if both paths are absent, queue-name-only
+Pods remain unmapped and the rules degrade to the core metric. In particular,
+`kueue_local_queue_resource_usage` is not a mapping source because it has no
+`cluster_queue` label.
 
 ### Cohort and workload dimensions
 
@@ -851,17 +887,18 @@ metrics:
       DCGM_FI_DEV_XID_ERRORS, gauge, Last XID error encountered.
       DCGM_FI_DEV_ECC_SBE_VOL_TOTAL, counter, Volatile single-bit ECC errors.
       DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Volatile double-bit ECC errors.
-      DCGM_FI_DEV_CLOCKS_EVENT_REASONS, gauge, Clock event reasons.
+      DCGM_EXP_CLOCK_EVENTS_COUNT, gauge, Clock events observed during the configured window.
   ```
 
   Every row must be supported by the installed DCGM Exporter. An unsupported
   DCGM field causes the exporter to exit, so validate the CSV against the
   installed exporter before applying it; one unsupported row blocks the
-  exporter rollout. Do not add both clock-reason spellings to one CSV: they map
-  to the same DCGM field ID, and the exporter maps that field back to the first
-  matching counter. The collector also allowlists the legacy
-  `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` spelling and singular XID spelling for
-  exporter versions that emit those names.
+  exporter rollout. Use the exporter-owned `DCGM_EXP_CLOCK_EVENTS_COUNT` row
+  for current clock-event collection. Do not add
+  `DCGM_FI_DEV_CLOCKS_EVENT_REASONS` to the CSV on exporter versions that reject
+  the raw bitmask. The collector retains the legacy
+  `DCGM_FI_DEV_CLOCK_THROTTLE_REASONS` and singular XID spellings for older
+  exporter versions.
 
   Create the ConfigMap before adding its reference to the `ClusterPolicy`.
   Otherwise, the exporter pods can enter `CreateContainerConfigError` while
