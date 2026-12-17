@@ -92,6 +92,12 @@ The receiver requests only these curated source families:
 - `kuberay_cluster_info` for RayJob-owned clusters; and
 - the curated Kueue queue/resource families used by accelerator attribution.
 
+Workload placement and active eviction are federated through the separate
+platform-context scrape job. Network counters are intentionally not
+federated: cAdvisor does not put the HostNetwork discriminator on those
+counters, so a recording-rule join after ingestion would be too late to keep
+node-interface data out of tenant storage.
+
 The source series are retained only when the resource ServiceMonitor sees the
 federation marker. Workload and OTLP pipelines remove that marker before
 export, so a tenant cannot forge a federated source.
@@ -105,6 +111,7 @@ disabled or has no data; absence is not converted to zero.
 ```text
 accelerator_dcgm_scrape_availability
 accelerator_dcgm_scrape_up
+accelerator_gpu_clock_event_observations
 accelerator_gpu_clock_throttle_reason
 accelerator_gpu_clock_throttle_reasons
 accelerator_gpu_ecc_dbe_errors_per_second
@@ -123,6 +130,7 @@ accelerator_gpu_hours_allocated_by_namespace_cohort
 accelerator_gpu_hours_allocated_by_namespace_gpu_tier
 accelerator_gpu_hours_allocated_by_namespace_queue
 accelerator_gpu_hours_allocated_by_namespace_workload_type
+accelerator_gpu_hours_allocated_by_owner
 accelerator_gpu_hours_allocated_by_served_model
 accelerator_gpu_hours_allocated_kueue
 accelerator_gpu_hours_beyond_quota_by_namespace
@@ -133,6 +141,7 @@ accelerator_gpu_memory_allocated_bytes
 accelerator_gpu_memory_allocated_bytes_by_namespace
 accelerator_gpu_memory_used_bytes
 accelerator_gpu_memory_used_bytes_by_namespace
+accelerator_gpu_pod_generation
 accelerator_gpu_power_usage_watts
 accelerator_gpu_power_usage_watts_by_namespace
 accelerator_gpu_utilization
@@ -142,6 +151,7 @@ accelerator_kueue_local_queue_cluster_queue
 accelerator_kueue_pod_queue
 accelerator_memory_used_bytes
 accelerator_memory_used_bytes_inference
+accelerator_pod_controller_owner
 accelerator_pod_owner
 accelerator_power_usage_watts
 accelerator_power_usage_watts_inference
