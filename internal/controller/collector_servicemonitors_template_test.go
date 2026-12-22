@@ -96,6 +96,9 @@ func TestCollectorServiceMonitorsPrometheusEndpointConfig(t *testing.T) { //noli
 	if honorLabels, found, err := unstructured.NestedBool(resourceEndpoint, "honorLabels"); err != nil || !found || !honorLabels {
 		t.Errorf("resource endpoint must honor trusted federated labels: found=%t value=%t error=%v", found, honorLabels, err)
 	}
+	if trackStaleness, found, err := unstructured.NestedBool(resourceEndpoint, "trackTimestampsStaleness"); err != nil || !found || !trackStaleness {
+		t.Errorf("resource endpoint must track staleness for explicit federated timestamps: found=%t value=%t error=%v", found, trackStaleness, err)
+	}
 	resourceRelabels, found, err := unstructured.NestedSlice(resourceEndpoint, "metricRelabelings")
 	if err != nil || !found || len(resourceRelabels) != 1 {
 		t.Fatalf("resource endpoint must keep exactly the federated resource metrics: found=%t error=%v relabels=%v", found, err, resourceRelabels)
@@ -202,9 +205,10 @@ func singleEndpoint(t *testing.T, sm unstructured.Unstructured) map[string]any {
 }
 
 // assertReservedNameDrop verifies the __name__ drop regex lists exactly the
-// record names emitted by the recording-rule templates: they all deploy into
-// the Prometheus this ServiceMonitor feeds, so a workload-seeded series
-// carrying any of those names would be summed alongside rule output.
+// active record names and withdrawn platform-context names. Active names
+// deploy into the Prometheus this ServiceMonitor feeds, while withdrawn names
+// remain reserved so workloads cannot forge deprecated tenant families or
+// collide with recording rules during rollout.
 // Set equality in both directions keeps the drop honest: a missing name
 // silently reopens the reserved-name hole, an extra name silently drops
 // unrelated workload metrics.
@@ -218,18 +222,19 @@ func assertReservedNameDrop(t *testing.T, regex any) {
 	want := reservedRecordingRuleNames(t)
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
-		t.Fatalf("reserved-name drop must list exactly the recording-rule record names:\ngot:  %v\nwant: %v", got, want)
+		t.Fatalf("reserved-name drop must list exactly the active and withdrawn names:\ngot:  %v\nwant: %v", got, want)
 	}
 }
 
-// reservedRecordingRuleNames extracts every record name from the recording-rule
-// templates, sorted. The raw template text is scanned (not the rendered
-// resources) so names inside template conditionals are covered as well.
+// reservedRecordingRuleNames extracts every active record name from the
+// recording-rule templates and adds withdrawn platform-context names. The raw
+// template text is scanned (not the rendered resources) so names inside
+// template conditionals are covered as well.
 func reservedRecordingRuleNames(t *testing.T) []string {
 	t.Helper()
 	recordRE := regexp.MustCompile(`(?m)^\s*- record:\s*(\S+)`)
 	var names []string
-	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate} {
+	for _, path := range []string{AcceleratorRecordingRulesTemplate, AcceleratorAttributionRulesTemplate, WorkloadLifecycleRulesTemplate, WorkloadPlatformContextRulesTemplate} {
 		templateBytes, err := resourcesFS.ReadFile(path)
 		if err != nil {
 			t.Fatalf("reading %s: %v", path, err)
@@ -238,7 +243,16 @@ func reservedRecordingRuleNames(t *testing.T) []string {
 			names = append(names, match[1])
 		}
 	}
+	names = append(names,
+		"workload_pod_network_receive_bytes_per_second",
+		"workload_pod_network_receive_drops_per_second",
+		"workload_pod_network_receive_errors_per_second",
+		"workload_pod_network_transmit_bytes_per_second",
+		"workload_pod_network_transmit_drops_per_second",
+		"workload_pod_network_transmit_errors_per_second",
+	)
 	slices.Sort(names)
+	names = slices.Compact(names)
 	return names
 }
 

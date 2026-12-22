@@ -54,7 +54,16 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 		"DCGM_FI_DEV_ECC_SBE_VOL_TOTAL",
 		"DCGM_FI_DEV_ECC_DBE_VOL_TOTAL",
 		"DCGM_FI_DEV_CLOCK_THROTTLE_REASONS",
-		"DCGM_FI_DEV_CLOCKS_EVENT_REASONS",
+		"DCGM_EXP_CLOCK_EVENTS_COUNT",
+		"DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+		"DCGM_FI_DEV_GPU_UTIL_RATIO",
+		"DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO",
+		"DCGM_FI_DEV_MEMORY_UTIL_RATIO",
+		"DCGM_FI_DEV_FB_USED_BYTES",
+		"DCGM_FI_DEV_FB_FREE_BYTES",
+		"DCGM_FI_DEV_BOARD_POWER_WATTS",
+		"DCGM_FI_DEV_SM_CLOCK_HERTZ",
+		"DCGM_FI_DEV_MEMORY_CLOCK_HERTZ",
 	}
 
 	for _, metric := range dcgmMetrics {
@@ -64,6 +73,9 @@ func TestDCGMMetricsAreRetainedWithOriginalNames(t *testing.T) {
 		if !strings.Contains(metricRelabelSection, metric) {
 			t.Errorf("metric %s must be retained by metric_relabel_configs", metric)
 		}
+	}
+	if strings.Contains(metricRelabelSection, "DCGM_FI_DEV_CLOCKS_EVENT_REASONS") {
+		t.Error("the unsupported raw DCGM clock-event bitmask field must not be collected")
 	}
 
 	if strings.Contains(relabelSection, "__name__") {
@@ -172,8 +184,8 @@ func TestPrometheusScrapeConfigContainsDCGMAndModelResourceJobs(t *testing.T) {
 		t.Fatalf("expected one DCGM scrape job in the TargetAllocator receiver; job count=%d, jobs=%v", len(jobs), jobs)
 	}
 	resourceJobs := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")
-	if len(resourceJobs) != 1 || resourceJobs["cluster-prometheus-model-resources"] == nil {
-		t.Fatalf("expected one model-resource scrape job in the static receiver; job count=%d, jobs=%v", len(resourceJobs), resourceJobs)
+	if len(resourceJobs) != 2 || resourceJobs["cluster-prometheus-model-resources"] == nil || resourceJobs["cluster-prometheus-workload-platform-context"] == nil {
+		t.Fatalf("expected model-resource and workload platform-context scrape jobs in the static receiver; job count=%d, jobs=%v", len(resourceJobs), resourceJobs)
 	}
 }
 
@@ -191,17 +203,10 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 		t.Fatal("metrics/federation pipeline must include the model-resource federation receiver")
 	}
 	metricRelabelConfigs, found, err := unstructured.NestedSlice(job, "metric_relabel_configs")
-	if err != nil || !found || len(metricRelabelConfigs) != 2 {
-		t.Fatalf("federation job must have two metric relabel rules: found=%t configs=%v error=%v", found, metricRelabelConfigs, err)
+	if err != nil || !found {
+		t.Fatalf("federation job metric relabel configs must be present: found=%t error=%v", found, err)
 	}
-	markerRule, ok := metricRelabelConfigs[0].(map[string]any)
-	if !ok || markerRule["action"] != "replace" || markerRule["target_label"] != "odh_federation_source" || markerRule["replacement"] != "model-resources" {
-		t.Errorf("federation job must mark its source: %v", metricRelabelConfigs[0])
-	}
-	metricRelabelRule, ok := metricRelabelConfigs[1].(map[string]any)
-	if !ok || metricRelabelRule["action"] != "labeldrop" || metricRelabelRule["regex"] != "prometheus(_replica)?" {
-		t.Errorf("federation job must drop Prometheus replica identity labels: %v", metricRelabelConfigs[1])
-	}
+	assertModelResourceMetricRelabelConfigs(t, metricRelabelConfigs)
 	assertAuthenticatedModelResourceFederationJob(t, job)
 
 	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
@@ -283,6 +288,88 @@ func TestModelResourceFederationScrapeIsNarrowAndAuthenticated(t *testing.T) {
 	}
 }
 
+func TestPlatformContextFederationScrapeIsSanitizedAndAuthenticated(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	job := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")["cluster-prometheus-workload-platform-context"]
+	if job == nil {
+		t.Fatal("workload platform-context federation scrape job must be present")
+	}
+	assertAuthenticatedModelResourceFederationJob(t, job)
+
+	params, found, err := unstructured.NestedStringSlice(job, "params", "match[]")
+	if err != nil || !found || len(params) != 2 {
+		t.Fatalf("platform-context federation job must have exactly two metric matchers: found=%t params=%v error=%v", found, params, err)
+	}
+	for _, want := range []string{
+		`{__name__="kube_pod_info", namespace=~".+", pod=~".+", node=~".+"}`,
+		`{__name__="kube_pod_status_reason", namespace=~".+", pod=~".+", reason="Evicted"}`,
+	} {
+		if !slices.Contains(params, want) {
+			t.Errorf("platform-context federation job is missing matcher %q: %v", want, params)
+		}
+	}
+	for _, matcher := range params {
+		if strings.Contains(matcher, "container_network_") {
+			t.Errorf("platform-context federation must not request raw network counters: %q", matcher)
+		}
+	}
+
+	metricRelabelConfigs, found, err := unstructured.NestedSlice(job, "metric_relabel_configs")
+	if err != nil || !found || len(metricRelabelConfigs) != 3 {
+		t.Fatalf("platform-context federation job must mark, deduplicate, and sanitize samples: found=%t configs=%v error=%v", found, metricRelabelConfigs, err)
+	}
+	markerRule, ok := metricRelabelConfigs[0].(map[string]any)
+	if !ok || markerRule["action"] != "replace" || markerRule["target_label"] != "odh_federation_source" || markerRule["replacement"] != "model-resources" {
+		t.Errorf("platform-context federation job must mark its source: %v", metricRelabelConfigs[0])
+	}
+	replicaRule, ok := metricRelabelConfigs[1].(map[string]any)
+	if !ok || replicaRule["action"] != "labeldrop" || replicaRule["regex"] != "prometheus(_replica)?" {
+		t.Errorf("platform-context federation job must drop Prometheus replica identity labels: %v", metricRelabelConfigs[1])
+	}
+	labelKeepRule, ok := metricRelabelConfigs[2].(map[string]any)
+	if !ok || labelKeepRule["action"] != "labelkeep" ||
+		labelKeepRule["regex"] != "__name__|namespace|pod|uid|node|reason|odh_federation_source" {
+		t.Errorf("platform-context federation job must retain only rule-input identity labels: %v", metricRelabelConfigs[2])
+	}
+}
+
+func assertModelResourceMetricRelabelConfigs(t *testing.T, configs []any) {
+	t.Helper()
+
+	if len(configs) != 3 {
+		t.Fatalf("federation job must have three metric relabel rules: configs=%v", configs)
+	}
+
+	markerRule, ok := configs[0].(map[string]any)
+	if !ok || markerRule["action"] != "replace" || markerRule["target_label"] != "odh_federation_source" || markerRule["replacement"] != "model-resources" {
+		t.Errorf("federation job must mark its source: %v", configs[0])
+	}
+
+	namespaceRule, ok := configs[1].(map[string]any)
+	if !ok {
+		t.Fatalf("federation job namespace normalization rule has unexpected type: %T", configs[1])
+	}
+	sourceLabels, found, err := unstructured.NestedStringSlice(namespaceRule, "source_labels")
+	if err != nil || !found || !slices.Equal(sourceLabels, []string{"__name__", "exported_namespace"}) {
+		t.Errorf("federation job must normalize only from metric name and exported namespace: found=%t labels=%v error=%v", found, sourceLabels, err)
+	}
+	for key, want := range map[string]any{
+		"action":       "replace",
+		"regex":        `^kueue_local_queue_(admission_fair_sharing_usage|resource_usage|unadmitted_workloads);(.+)$`,
+		"target_label": "namespace",
+		"replacement":  "$2",
+	} {
+		if namespaceRule[key] != want {
+			t.Errorf("federation job namespace normalization %q: got %v, want %v", key, namespaceRule[key], want)
+		}
+	}
+
+	metricRelabelRule, ok := configs[2].(map[string]any)
+	if !ok || metricRelabelRule["action"] != "labeldrop" || metricRelabelRule["regex"] != "prometheus(_replica)?" {
+		t.Errorf("federation job must drop Prometheus replica identity labels: %v", configs[2])
+	}
+}
+
 func assertAuthenticatedModelResourceFederationJob(t *testing.T, job map[string]any) {
 	t.Helper()
 
@@ -347,10 +434,10 @@ func TestModelResourceFederationIsOmittedWithoutMetricsStorage(t *testing.T) {
 // re-scrape stamps the zombie series fresh — so GPU-hours allocation keeps
 // being recorded for up to 5m after release. 90s is 3x the 30s scrape
 // interval: it survives two missed scrapes with margin while bounding the
-// release tail to ~90s. send_timestamps must stay unset on the workload
-// exporter: it also serves tenant OTLP pushes, and exporter timestamps from
-// skewed tenant clocks would be rejected as out-of-order, dropping tenant
-// metrics.
+// release tail to ~90s. Only the isolated federation exporter may send
+// timestamps: the workload exporter also serves tenant OTLP pushes, and
+// exporter timestamps from skewed tenant clocks would be rejected as
+// out-of-order, dropping tenant metrics.
 func TestPrometheusExportersExpireStaleSeries(t *testing.T) {
 	collector := renderCollectorTemplate(t)
 	for _, name := range []string{"prometheus", "prometheus/federation"} {
@@ -361,8 +448,27 @@ func TestPrometheusExportersExpireStaleSeries(t *testing.T) {
 		if exporter["metric_expiration"] != "90s" {
 			t.Errorf("exporter %q must expire stale series at 90s (3x the 30s scrape interval), got %v", name, exporter["metric_expiration"])
 		}
-		if _, found := exporter["send_timestamps"]; found {
+		sendTimestamps, found := exporter["send_timestamps"]
+		if name == "prometheus/federation" {
+			if !found || sendTimestamps != true {
+				t.Errorf("federation exporter must preserve source timestamps, got found=%t value=%v", found, sendTimestamps)
+			}
+		} else if found {
 			t.Errorf("exporter %q must not set send_timestamps: it serves tenant OTLP pushes whose skewed clocks would make samples out-of-order", name)
+		}
+	}
+}
+
+func TestFederationScrapesHonorSourceTimestamps(t *testing.T) {
+	collector := renderCollectorTemplate(t)
+	jobs := renderedPrometheusScrapeJobsForReceiver(t, collector, "prometheus/cluster_resources")
+	for _, name := range []string{"cluster-prometheus-model-resources", "cluster-prometheus-workload-platform-context"} {
+		job := jobs[name]
+		if job == nil {
+			t.Fatalf("federation job %q must be present", name)
+		}
+		if honorTimestamps, found := job["honor_timestamps"]; !found || honorTimestamps != true {
+			t.Errorf("federation job %q must preserve upstream sample timestamps, got found=%t value=%v", name, found, honorTimestamps)
 		}
 	}
 }
@@ -539,27 +645,58 @@ func TestOpenTelemetryCollectorTemplateRendersValidGPUConfig(t *testing.T) {
 		t.Fatalf("GPU metric transform processor must be present: found=%t, error=%v", found, err)
 	}
 	metricStatements, ok := transform["metric_statements"].([]any)
-	if !ok || len(metricStatements) != 1 {
-		t.Fatalf("GPU metric transform must contain one metric statement block, got %v", transform["metric_statements"])
+	if !ok || len(metricStatements) != 2 {
+		t.Fatalf("GPU metric transform must contain datapoint and metric statement blocks, got %v", transform["metric_statements"])
 	}
-	statementBlock, ok := metricStatements[0].(map[string]any)
-	if !ok {
-		t.Fatalf("GPU metric statement block has unexpected type: %T", metricStatements[0])
+	expectedBlocks := []struct {
+		context    string
+		statements []string
+	}{
+		{
+			context: "datapoint",
+			statements: []string{
+				`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"`,
+				`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"`,
+				`set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"`,
+				`set(datapoint.value_double, datapoint.value_double / 1048576) where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"`,
+				`set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"`,
+				`set(datapoint.value_double, datapoint.value_double / 1000000) where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"`,
+			},
+		},
+		{
+			context: "metric",
+			statements: []string{
+				`set(metric.name, "DCGM_FI_DEV_GPU_UTIL") where metric.name == "DCGM_FI_DEV_GPU_UTIL_RATIO"`,
+				`set(metric.name, "DCGM_FI_PROF_GR_ENGINE_ACTIVE") where metric.name == "DCGM_FI_PROF_GR_ENGINE_UTIL_RATIO"`,
+				`set(metric.name, "DCGM_FI_DEV_MEM_COPY_UTIL") where metric.name == "DCGM_FI_DEV_MEMORY_UTIL_RATIO"`,
+				`set(metric.name, "DCGM_FI_DEV_GPU_TEMP") where metric.name == "DCGM_FI_DEV_GPU_TEMP_CELSIUS"`,
+				`set(metric.name, "DCGM_FI_DEV_FB_USED") where metric.name == "DCGM_FI_DEV_FB_USED_BYTES"`,
+				`set(metric.name, "DCGM_FI_DEV_FB_FREE") where metric.name == "DCGM_FI_DEV_FB_FREE_BYTES"`,
+				`set(metric.name, "DCGM_FI_DEV_POWER_USAGE") where metric.name == "DCGM_FI_DEV_BOARD_POWER_WATTS"`,
+				`set(metric.name, "DCGM_FI_DEV_SM_CLOCK") where metric.name == "DCGM_FI_DEV_SM_CLOCK_HERTZ"`,
+				`set(metric.name, "DCGM_FI_DEV_MEM_CLOCK") where metric.name == "DCGM_FI_DEV_MEMORY_CLOCK_HERTZ"`,
+			},
+		},
 	}
-	statements, ok := statementBlock["statements"].([]any)
-	if !ok {
-		t.Fatalf("GPU metric transform statements have unexpected type: %T", statementBlock["statements"])
-	}
-	expectedStatements := []string{
-		`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_GPU_UTIL"`,
-		`set(datapoint.value_double, datapoint.value_double / 100) where metric.name == "DCGM_FI_DEV_MEM_COPY_UTIL"`,
-	}
-	if len(statements) != len(expectedStatements) {
-		t.Fatalf("expected %d GPU scaling statements, got %d", len(expectedStatements), len(statements))
-	}
-	for index, expected := range expectedStatements {
-		if statements[index] != expected {
-			t.Errorf("GPU metric statement %d: got %v, want %s", index, statements[index], expected)
+	for blockIndex, expected := range expectedBlocks {
+		statementBlock, ok := metricStatements[blockIndex].(map[string]any)
+		if !ok {
+			t.Fatalf("GPU metric statement block %d has unexpected type: %T", blockIndex, metricStatements[blockIndex])
+		}
+		if statementBlock["context"] != expected.context {
+			t.Errorf("GPU metric statement block %d context: got %v, want %s", blockIndex, statementBlock["context"], expected.context)
+		}
+		statements, ok := statementBlock["statements"].([]any)
+		if !ok {
+			t.Fatalf("GPU metric transform statements have unexpected type: %T", statementBlock["statements"])
+		}
+		if len(statements) != len(expected.statements) {
+			t.Fatalf("expected %d GPU statements in block %d, got %d", len(expected.statements), blockIndex, len(statements))
+		}
+		for index, want := range expected.statements {
+			if statements[index] != want {
+				t.Errorf("GPU metric statement block %d index %d: got %v, want %s", blockIndex, index, statements[index], want)
+			}
 		}
 	}
 
